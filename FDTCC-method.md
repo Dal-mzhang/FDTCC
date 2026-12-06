@@ -6,6 +6,27 @@ MiniSEED-only revision: Miao Zhang, with assistance from Codex.
 
 FDTCC measures phase differential travel times between selected earthquake pairs. The output can be used by hypoDD, GrowClust and other compatible relocation programs. This revision uses MiniSEED 2 waveforms exclusively; it does not read, convert or write SAC waveforms.
 
+## Detailed changes from the original version
+
+The comparison below uses the original GitHub version at [commit 86b4992](https://github.com/Dal-mzhang/FDTCC/tree/86b49929fadf82f9fd6a1c7b9b584d4a9da7697a). The waveform-input row describes the current MiniSEED-only revision; the original SAC reader is no longer included.
+
+| Area | Change and effect |
+|---|---|
+| SNR | The original code divides signal power by noise power without checking for a zero denominator. The revised kernel skips the affected phase measurement if either event has zero noise power, nonfinite signal or noise power, or an empty SNR window on a selected component. Individual zero-valued samples are allowed when the noise window still has positive total power. |
+| SNR threshold for S | Each event must exceed the configured threshold. With E+N, the code uses the mean of the two component SNRs for each event. With one component, it uses that component's SNR. A failure on a selected component rejects that S measurement, including when Z is also present; Z is not substituted to bypass a failed SNR check. |
+| Correlation | P and S use double-precision waveform products, reject zero-energy normalization windows, and search both endpoints of the permitted lag interval. These changes affect very small or large amplitudes and shifts at the positive search limit. The original point-count expression could omit that positive endpoint; the revision uses `Npoint = 2 * ref_shift`. |
+| Catalogs and picks | Event pairs and phase picks are matched by catalog ID. Sparse IDs are supported, duplicate catalog IDs and unknown IDs in pair headers produce errors, and pick storage grows with the number of observed phases. |
+| Travel times | The code checks the table dimensions and spacing against the supplied grid parameters, indexes the actual grid, and reports out-of-range lookups. It also handles REAL tables whose first distance node is one grid step from zero. |
+| MiniSEED input and filtering | Waveform reads check sample intervals and require complete analysis-window coverage, including filter padding. Gaps and missing edge samples make the affected component unavailable. No SAC waveforms or intermediate waveform copies are created. The taper handles short traces for which its rounded taper length is zero. |
+| Daily timing | Absolute daily pick times and window bounds use double precision. Sample offsets are computed relative to MiniSEED UTC timestamps, correcting observed late-day sample-alignment errors at higher sampling rates. |
+| Command line and build | The revision checks input records, option arguments and dimensions. The Makefile supports configurable compiler, SAC DSP and OpenMP settings, including Apple Clang with Homebrew libomp, and creates the library output directory during the build. SAC libraries are retained for filtering mathematics, not waveform file I/O. |
+
+### Separate filters for SNR and cross-correlation
+
+With bandpass filtering enabled, FDTCC preprocesses each P or S window once and applies two Butterworth filters with the corners specified by `-B`. A two-pole, one-pass filter supplies the samples for the signal-to-noise power ratio. This avoids backward filter ringing from the arrival entering the pre-pick noise window. A four-pole, two-pass filter supplies the samples for cross-correlation. With filtering disabled, both calculations use the original waveform samples.
+
+For event pair 1–7, the demo's 2–8 Hz settings now retain **B918 P at a differential time of 0.0932 s and a reported correlation of 0.94**. The four previously accepted rows keep their differential times and correlations. The bundled `Demo/dt.cc` includes the additional measurement.
+
 ## Parameters
 
 ```text
