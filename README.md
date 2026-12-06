@@ -1,5 +1,4 @@
-# FDTCC: direct MiniSEED input
-
+# FDTCC2: updated version
 FDTCC computes waveform cross-correlation differential times for earthquake relocation. This edition reads **MiniSEED 2 only** through ObsPy and passes analysis windows to the C correlation kernel in memory. It creates no SAC waveforms or intermediate waveform copies. Daily and event-cut recordings use the same command-line interface.
 
 ## Versions and authorship
