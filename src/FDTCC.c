@@ -4,7 +4,8 @@
                              Dalhouise University         
                                  Nov. 15 2019		
 
-# create the dt.cc file from raw continuous SAC file or cut SAC file
+# MiniSEED-only revision (2026): Miao Zhang, with assistance from Codex.
+# Create dt.cc from daily or event-cut MiniSEED samples supplied in memory.
 #
 #  -------|-----------|------------------|------
 #             (wb)   pick      (wa)
@@ -14,7 +15,7 @@
 # For S phase CC, if your "wb" is larger than 0.5*(ts-tp), it will be replaced
 # by 0.5*(ts-tp) to make sure you don't include P phase.
 ---------------------------------------------------------------------------*/
-#include "sac.h"
+#include "waveform.h"
 #include <math.h>
 #include <omp.h>
 #include <stdio.h>
@@ -43,6 +44,7 @@ typedef struct picks {
 typedef struct event_pair {
     int event1;
     int event2;
+    int index[2];
     PICK* pk;
 
 } PAIR;
@@ -65,16 +67,16 @@ typedef struct eventinfo {
     float evdp;
     int event;
     float* pSNR;
-    float* sSNR;
 } EVENT;
 
 typedef struct phases {
     char sta[10];
     char phase[5];
+    float time;
 } PHASE;
 
 typedef struct phaseinfo {
-    float* time;
+    int count, capacity;
     PHASE* pa;
 } PHASEINF;
 
@@ -92,20 +94,25 @@ typedef struct ttable {
 } TTT;
 
 // declaration of function
-void SubccS(PAIR*, float**, float**, int*, int, int);
+enum { EAST, NORTH, VERTICAL, S_COMPONENTS };
+typedef struct {
+    float *wave[S_COMPONENTS];
+    double snr[S_COMPONENTS];
+} SArrival;
+
+static void SubccS(PAIR*, const SArrival*, const SArrival*, const int*, int, int, int);
 void SubccP(PAIR*, float**, int*, int, int);
-void Correct_Sshift(PAIR*, float*, char**, int*);
-void Correct_Pshift(PAIR*, float*, char**, int*);
+void Correct_Sshift(PAIR*, double*, char**, int*);
+void Correct_Pshift(PAIR*, double*, char**, int*);
 void Transfer_sec(EVENT*, int);
 void Cal_tt(PAIR*, PAIR*, EVENT*, STATION*);
-void Search_event(PAIR*, EVENT*, int*, int);
+
 void ddistaz(double, double, double, double, double*);
-void Cal_sSNR(float**, float**, int*);
-void Cal_pSNR(float**, int*);
+static double component_snr(const float *wave, float before, float after);
 void Replace(PAIR*, PHASEINF*, int, int);
 void taper(float*, int, float, float);
 void rtrend(float*, int);
-void bpcc(float*, SACHEAD, float, float);
+static void prepare_bandpass(float *wave, int npts);
 void xapiir(float*, int, char*, double, double, int, char*, double, double, double, int);
 
 TTT* TB;
@@ -139,27 +146,129 @@ float thre_SNR = 1.0;
 float thre_shift = 1.5;
 float timezone = 0 * 3600; //not tested
 
-int main(int argc, char** argv)
+typedef struct {
+    int id, index;
+} EventIndex;
+
+static int compare_ids(const void *a, const void *b)
+{
+    const EventIndex *left = a, *right = b;
+    return (left->id > right->id) - (left->id < right->id);
+}
+
+static int event_index(const EventIndex *catalog, int id)
+{
+    EventIndex key = {id, 0};
+    const EventIndex *found = bsearch(&key, catalog, ne, sizeof key, compare_ids);
+    return found ? found->index : -1;
+}
+
+static int grid_columns, grid_rows;
+
+static int configure_grid(int count)
+{
+    if (count <= 0 || !isfinite(tdx) || !isfinite(tdh))
+        return 0;
+    grid_columns = 1;
+    while (grid_columns < count && TB[grid_columns].dep == TB[0].dep)
+        grid_columns++;
+    if (count % grid_columns != 0)
+        return 0;
+    grid_rows = count / grid_columns;
+    for (int i = 0; i < count; i++) {
+        double distance = TB[0].gdist + (i % grid_columns) * (double)tdx;
+        double depth = TB[0].dep + (i / grid_columns) * (double)tdh;
+        if (!isfinite(TB[i].gdist) || !isfinite(TB[i].dep) ||
+            fabs(TB[i].gdist - distance) > 0.001 * tdx ||
+            fabs(TB[i].dep - depth) > 0.001 * tdh)
+            return 0;
+    }
+    return 1;
+}
+
+static int grid_index(double distance, double depth)
+{
+    /* Some REAL tables start one distance step from zero. Use the first
+       node and its travel-time derivative for that near-source interval. */
+    double last_distance = TB[grid_columns - 1].gdist;
+    double last_depth = TB[(grid_rows - 1) * grid_columns].dep;
+    if (!isfinite(distance) || !isfinite(depth) ||
+        distance < fmax(0.0, TB[0].gdist - tdx) - 0.001 * tdx ||
+        distance > last_distance + 0.001 * tdx ||
+        depth < TB[0].dep - 0.001 * tdh || depth > last_depth + 0.001 * tdh) {
+        fprintf(stderr, "Outside travel-time grid: distance %.5f degrees, depth %.3f km\n",
+                distance, depth);
+        exit(EXIT_FAILURE);
+    }
+    int col = (int)lround(fmax(0.0, (distance - TB[0].gdist) / tdx));
+    int row = (int)lround((depth - TB[0].dep) / tdh);
+    return row * grid_columns + col;
+}
+
+static float *read_arrival(const char *path, double pick, float before, float after,
+                           float low, float high, double *snr)
+{
+    *snr = -1;
+    WaveHeader hd;
+    float *wave = read_waveform(path, &hd, pick - before - 1, pick + after + 1);
+    if (!wave)
+        return NULL;
+    /* Largest possible sample index is in the full correlation window. */
+    int last = (int)(1 / delta) + (int)((before + after) / delta - 0.5);
+    if (fabs(hd.delta - delta) > 1e-5 * delta || hd.npts <= last || hd.npts < 2) {
+        fprintf(stderr, "Skipping %s: incompatible sample interval or too few samples\n", path);
+        free(wave);
+        return NULL;
+    }
+    /* The input adapter marks internal MiniSEED gaps with NaN. Require
+       continuous data throughout the cut, including the filter padding. */
+    for (int i = 0; i < hd.npts; i++) {
+        if (!isfinite(wave[i])) {
+            free(wave);
+            return NULL;
+        }
+    }
+    if (low > 0 && high > 0) {
+        prepare_bandpass(wave, hd.npts);
+        size_t bytes = sizeof(*wave) * hd.npts;
+        float *snr_wave = malloc(bytes);
+        if (!snr_wave) {
+            perror("Allocating SNR waveform");
+            exit(EXIT_FAILURE);
+        }
+        memcpy(snr_wave, wave, bytes);
+        /* The forward-only filter avoids backward ringing in the pre-pick noise. */
+        xapiir(snr_wave, hd.npts, SAC_BUTTERWORTH, 0, 0, 2, SAC_BANDPASS, low, high, hd.delta, 1);
+        *snr = component_snr(snr_wave, before, after);
+        free(snr_wave);
+        xapiir(wave, hd.npts, SAC_BUTTERWORTH, 0, 0, 4, SAC_BANDPASS, low, high, hd.delta, 2);
+    } else {
+        *snr = component_snr(wave, before, after);
+    }
+    return wave;
+}
+
+int fdtcc_main(int argc, char** argv)
 {
     FILE *fp1, *fp2, *fp3;
     int i, j, error = 0;
-    float low, high;
+    float low = -1, high = -1;
     char lines[500], flag[10];
     char staDir[100], tttDir[100], wavDir[100], eveDir[100], dctDir[100],
         paDir[100];
-    float jk, jk1, jk2, jk3, jk4, jk5, jk6, jk7, jk8, jk9, jk10, jk11, jk12, jk13;
+    float jk, jk1, jk2, jk3;
     int ID_event;
-    int k = 0, kk = 0;
+    int k = 0;
     int f = -3;
     char **staP, **staS1, **staS2;
-    float *ptriger, *s1triger, *s2triger;
-    float **waveP, **waveS1, **waveS2;
-    int *labelP, *labelS1, *labelS2, *markP, *markS1, *markS2;
+    double *ptriger, *s1triger, *s2triger;
+    float **waveP;
+    SArrival *s_arrivals;
+    int *labelP, *labelS1, *labelS2, *markP;
     double memory_require;
     char **la_staP, **la_staS1, **la_staS2;
-    SACHEAD hd1, hd2, hd3;
     int size, npp, nss;
-    int ife, ifd, ifp;
+    int ife = 0, ifd = 0, ifp = 0;
     extern int np, ne, ns, ntb;
     extern float threshold, delta, trx, tdx, trh, tdh, wa, wb, wf, was, wbs, wfs;
 
@@ -168,7 +277,8 @@ int main(int argc, char** argv)
         if (argv[i][0] == '-') {
             switch (argv[i][1]) {
             case 'C':
-                sscanf(&argv[i][2], "%d/%d/%d", &ife, &ifd, &ifp);
+                error = sscanf(&argv[i][2], "%d/%d/%d", &ife, &ifd, &ifp) != 3;
+                break;
             case 'W':
                 sscanf(&argv[i][2], "%f/%f/%f/%f/%f/%f", &wb, &wa, &wf, &wbs, &was,
                     &wfs);
@@ -193,7 +303,9 @@ int main(int argc, char** argv)
         }
     }
 
-    if (argc < 9 || error == 1) {
+    if (argc < 10 || (ife && argc < 11) || (ifd && argc < 12) ||
+        (ifp && argc < 13) || error || !(delta > 0) || !isfinite(delta) ||
+        !(tdx > 0) || !(tdh > 0) || !(wb >= 0 && wa >= 0 && wbs >= 0 && was >= 0 && wf >= 0 && wfs >= 0)) {
         fprintf(stderr, "Usage:  Fast double-difference cross-correlation (FDTCC) \n");
         fprintf(stderr, "        Create the dt.cc file for hypoDD, tomoDD, Growclust, etc.");
         fprintf(stderr, "(Authors: Min Liu & Miao Zhang)\n");
@@ -231,62 +343,31 @@ int main(int argc, char** argv)
         strcpy(paDir, argv[12]);
     else
         strcpy(paDir, "./phase.dat");
-    // read phase inforamtion phase.dat
-    PIN = (PHASEINF*)malloc(sizeof(PHASEINF) * (NE));
-    for (i = 0; i < NE; i++) {
-        PIN[i].pa = (PHASE*)malloc(sizeof(PHASE) * (NS * 2));
-        PIN[i].time = (float*)malloc(sizeof(float) * (NS * 2));
-    }
-    if ((fp1 = fopen(paDir, "r")) == NULL) {
-        fprintf(stderr, "Unable to open phasefile\n");
-        exit(-1);
-    }
-    while (fgets(lines, 150, fp1) != NULL) {
-        sscanf(lines, "%s", flag);
-        if (strcmp(flag, "#") == 0) {
-            sscanf(lines, "%s %f %f %f %f %f %f %f %f %f %f %f %f %f %d", flag, &jk2,
-                &jk3, &jk4, &jk5, &jk6, &jk7, &jk8, &jk9, &jk10, &jk11, &jk12,
-                &jk13, &jk13, &ID_event);
-            j = 0;
-        } else {
-            sscanf(lines, "%s %f %f %s", PIN[ID_event].pa[j].sta,
-                &PIN[ID_event].time[j], &jk, PIN[ID_event].pa[j].phase);
-            j++;
-        }
-    }
-    fclose(fp1);
     // read observed event pairs (dt.ct)
     PO = (PAIR*)malloc(sizeof(PAIR) * (NP));
-    for (i = 0; i < NP; i++) {
-        PO[i].pk = (PICK*)malloc(sizeof(PICK) * (NS * 2));
-    }
     if ((fp1 = fopen(dctDir, "r")) == NULL) {
         fprintf(stderr, "Unable to open dt.ct\n");
         exit(-1);
     }
     j = 0;
     k = 0;
-    while (fgets(lines, 100, fp1) != NULL) {
-        sscanf(lines, "%s", flag);
+    while (fgets(lines, sizeof lines, fp1) != NULL) {
+        if (sscanf(lines, "%9s", flag) != 1)
+            continue;
         if (strcmp(flag, "#") == 0) {
-            sscanf(lines, "%s %d %d", flag, &PO[k].event1, &PO[k].event2);
-            k++;
-            if (k > NP) {
-                fprintf(stderr, "Number of event-pairs exceeds the preset NP, please "
-                                "recompile with a larger NP!\n");
-                exit(-1);
+            if (k >= NP || sscanf(lines, "%*s %d %d", &PO[k].event1, &PO[k].event2) != 2) {
+                fprintf(stderr, "Invalid or excess pair in dt.ct\n");
+                return EXIT_FAILURE;
             }
-            kk = 0;
+            k++;
         } else {
-            sscanf(lines, "%s %.2f %.2f %f %s", PO[k - 1].pk[kk].sta,
-                &PO[k - 1].pk[kk].arr1, &PO[k - 1].pk[kk].arr2, &jk,
-                PO[k - 1].pk[kk].phase);
-            kk++;
-            j++;
-            if (kk > NS) {
-                fprintf(stderr, "Number of stations exceeds the preset NS, please "
-                                "recompile with a larger NS!\n");
-                exit(-1);
+            /* Pair headers select the events. Observed times come from phase.dat. */
+            char station[10], phase[5];
+            float arrival1, arrival2, weight;
+            if (k == 0 || sscanf(lines, "%9s %f %f %f %4s", station, &arrival1,
+                                 &arrival2, &weight, phase) != 5) {
+                fprintf(stderr, "Invalid observation in dt.ct\n");
+                return EXIT_FAILURE;
             }
         }
     }
@@ -301,8 +382,11 @@ int main(int argc, char** argv)
     ST = (STATION*)malloc(sizeof(STATION) * NS);
     k = 0;
     while (fgets(lines, 100, fp1) != NULL) {
-        sscanf(lines, "%f %f %s %s %s %f", &ST[k].stlo, &ST[k].stla, ST[k].net,
-            ST[k].sta, ST[k].comp, &ST[k].elev);
+        if (k >= NS || sscanf(lines, "%f %f %4s %7s %3s %f", &ST[k].stlo, &ST[k].stla, ST[k].net,
+            ST[k].sta, ST[k].comp, &ST[k].elev) != 6) {
+            fprintf(stderr, "Invalid or excess station in station file\n");
+            return EXIT_FAILURE;
+        }
         k++;
         if (k > NS) {
             fprintf(stderr, "Number of stations exceeds the preset NS, please "
@@ -319,15 +403,15 @@ int main(int argc, char** argv)
         exit(-1);
     }
     EVE = (EVENT*)malloc(sizeof(EVENT) * NE);
-    for (i = 0; i < NE; i++) {
-        EVE[i].pSNR = (float*)malloc(sizeof(float) * ns);
-        EVE[i].sSNR = (float*)malloc(sizeof(float) * ns);
-    }
+
     k = 0;
     while (fgets(lines, 100, fp1) != NULL) {
-        sscanf(lines, "%s %s %f %f %f %f %f %f %f %d", EVE[k].date, EVE[k].time,
+        if (k >= NE || sscanf(lines, "%9s %9s %f %f %f %f %f %f %f %d", EVE[k].date, EVE[k].time,
             &EVE[k].evla, &EVE[k].evlo, &EVE[k].evdp, &jk, &jk1, &jk2, &jk3,
-            &EVE[k].event);
+            &EVE[k].event) != 10) {
+            fprintf(stderr, "Invalid or excess event in catalog\n");
+            return EXIT_FAILURE;
+        }
         if (EVE[k].evdp > trh) {
             fprintf(stderr, "event out of the travel-time table, please update it\n");
             fprintf(stderr,
@@ -343,9 +427,70 @@ int main(int argc, char** argv)
         }
     }
     ne = k;
+    for (i = 0; i < ne; i++) {
+        EVE[i].pSNR = malloc(ns * sizeof(float));
+    }
     printf("	FDTCC reads %d events\n", k);
     Transfer_sec(EVE, ne);
     fclose(fp1);
+    fp1 = NULL;
+    EventIndex *catalog = calloc(ne, sizeof *catalog);
+    PIN = calloc(ne, sizeof *PIN);
+    if (ne && (!catalog || !PIN))
+        goto catalog_error;
+    for (i = 0; i < ne; i++)
+        catalog[i] = (EventIndex){EVE[i].event, i};
+    qsort(catalog, ne, sizeof *catalog, compare_ids);
+    for (i = 1; i < ne; i++) {
+        if (catalog[i].id == catalog[i - 1].id) {
+            fprintf(stderr, "Duplicate catalog event ID %d\n", catalog[i].id);
+            goto catalog_error;
+        }
+    }
+    for (i = 0; i < np; i++) {
+        PO[i].index[0] = event_index(catalog, PO[i].event1);
+        PO[i].index[1] = event_index(catalog, PO[i].event2);
+        if (PO[i].index[0] < 0 || PO[i].index[1] < 0) {
+            fprintf(stderr, "Pair %d %d refers to an event missing from event.sel\n",
+                    PO[i].event1, PO[i].event2);
+            goto catalog_error;
+        }
+    }
+    fp1 = fopen(paDir, "r");
+    if (!fp1) {
+        perror(paDir);
+        goto catalog_error;
+    }
+    int index = -1;
+    while (fgets(lines, sizeof lines, fp1)) {
+        if (sscanf(lines, "%9s", flag) != 1)
+            continue;
+        if (strcmp(flag, "#") == 0) {
+            if (sscanf(lines, "%*s %*f %*f %*f %*f %*f %*f %*f %*f %*f %*f %*f %*f %*f %d", &ID_event) != 1) {
+                fprintf(stderr, "Invalid phase header in %s\n", paDir);
+                goto catalog_error;
+            }
+            index = event_index(catalog, ID_event);
+        } else if (index >= 0) {
+            PHASEINF *picks = &PIN[index];
+            if (picks->count == picks->capacity) {
+                int capacity = picks->capacity ? 2 * picks->capacity : 16;
+                PHASE *items = realloc(picks->pa, capacity * sizeof *items);
+                if (!items)
+                    goto catalog_error;
+                picks->pa = items;
+                picks->capacity = capacity;
+            }
+            PHASE *pick = &picks->pa[picks->count];
+            if (sscanf(lines, "%9s %f %*f %4s", pick->sta, &pick->time, pick->phase) != 3) {
+                fprintf(stderr, "Invalid pick for event %d\n", ID_event);
+                goto catalog_error;
+            }
+            picks->count++;
+        }
+    }
+    fclose(fp1);
+    free(catalog);
     // read tt table (REAL format)
     if ((fp1 = fopen(tttDir, "r")) == NULL) {
         fprintf(stderr, "Unable to open tttDir\n");
@@ -354,9 +499,18 @@ int main(int argc, char** argv)
     TB = (TTT*)malloc(sizeof(TTT) * ntb);
     k = 0;
     while (fgets(lines, 300, fp1) != NULL) {
-        sscanf(lines, "%lf %lf %lf %lf %lf %lf %lf %lf %s %s", &TB[k].gdist,
+        if (k >= ntb || sscanf(lines, "%lf %lf %lf %lf %lf %lf %lf %lf %9s %9s", &TB[k].gdist,
             &TB[k].dep, &TB[k].ptime, &TB[k].stime, &TB[k].prayp, &TB[k].srayp,
-            &TB[k].phslow, &TB[k].shslow, TB[k].pphase, TB[k].sphase);
+            &TB[k].phslow, &TB[k].shslow, TB[k].pphase, TB[k].sphase) != 10) {
+            fprintf(stderr, "Invalid or excess travel-time table row\n");
+            return EXIT_FAILURE;
+        }
+        if (!isfinite(TB[k].ptime) || !isfinite(TB[k].stime) ||
+            !isfinite(TB[k].prayp) || !isfinite(TB[k].srayp) ||
+            !isfinite(TB[k].phslow) || !isfinite(TB[k].shslow)) {
+            fprintf(stderr, "Nonfinite travel-time table value\n");
+            return EXIT_FAILURE;
+        }
         k++;
         if (k > ntb) {
             fprintf(stderr, "Line of travel-time exceeds the preset ntb, please "
@@ -364,13 +518,18 @@ int main(int argc, char** argv)
             exit(-1);
         }
     }
+    fclose(fp1);
+    if (!configure_grid(k)) {
+        fprintf(stderr, "Invalid travel-time grid or spacing does not match -G\n");
+        return EXIT_FAILURE;
+    }
     printf("	FDTCC reads %d travel-times\n", k);
 
     // memory check
     npp = (int)(((wa + wb + 2)) / delta + 1);
     nss = (int)(((was + wbs + 2)) / delta + 1);
-    size = ne * ns * 3;
-    memory_require = ((size / (1024.0 * 1024.0 * 1024.0)) * npp) * sizeof(float);
+    size = ne * ns;
+    memory_require = (size / (1024.0 * 1024.0 * 1024.0)) * (npp + 2.0 * nss) * sizeof(float);
     printf("	Memory require > %.2lf GB.\n", memory_require);
 
     // creat event pairs with theoretical travel times
@@ -424,9 +583,9 @@ int main(int argc, char** argv)
     fclose(fp1);
     fclose(fp2);
     fclose(fp3);
-    ptriger = (float*)malloc(ne * ns * sizeof(float));
-    s1triger = (float*)malloc(ne * ns * sizeof(float));
-    s2triger = (float*)malloc(ne * ns * sizeof(float));
+    ptriger = (double*)malloc(ne * ns * sizeof(double));
+    s1triger = (double*)malloc(ne * ns * sizeof(double));
+    s2triger = (double*)malloc(ne * ns * sizeof(double));
     staP = (char**)malloc(sizeof(char*) * ne * ns);
     staS1 = (char**)malloc(sizeof(char*) * ne * ns);
     staS2 = (char**)malloc(sizeof(char*) * ne * ns);
@@ -442,20 +601,12 @@ int main(int argc, char** argv)
         la_staS2[i] = (char*)malloc(sizeof(char) * 10);
     }
     waveP = (float**)calloc(ne * ns, sizeof(float*));
-    for (i = 0; i < ne * ns; i++)
-        waveP[i] = (float*)calloc(npp, sizeof(float));
-    waveS1 = (float**)calloc(ne * ns, sizeof(float*));
-    for (i = 0; i < ne * ns; i++)
-        waveS1[i] = (float*)calloc(nss, sizeof(float));
-    waveS2 = (float**)calloc(ne * ns, sizeof(float*));
-    for (i = 0; i < ne * ns; i++)
-        waveS2[i] = (float*)calloc(nss, sizeof(float));
+    s_arrivals = calloc(size, sizeof(*s_arrivals));
+    unsigned char *needs_vertical = calloc(size, sizeof(*needs_vertical));
     labelP = (int*)malloc(ne * ns * sizeof(int));
     labelS1 = (int*)malloc(ne * ns * sizeof(int));
     labelS2 = (int*)malloc(ne * ns * sizeof(int));
     markP = (int*)malloc(ne * ns * sizeof(int));
-    markS1 = (int*)malloc(ne * ns * sizeof(int));
-    markS2 = (int*)malloc(ne * ns * sizeof(int));
     fp1 = fopen(INPUT1, "r");
     fp2 = fopen(INPUT2, "r");
     fp3 = fopen(INPUT3, "r");
@@ -464,62 +615,51 @@ int main(int argc, char** argv)
         exit(-1);
     }
     for (i = 0; i < ne * ns; i++) {
-        fscanf(fp1, "%s %s %f %d", staP[i], la_staP[i], &ptriger[i], &labelP[i]);
-        fscanf(fp2, "%s %s %f %d", staS1[i], la_staS1[i], &s1triger[i],
+        fscanf(fp1, "%255s %9s %lf %d", staP[i], la_staP[i], &ptriger[i], &labelP[i]);
+        fscanf(fp2, "%255s %9s %lf %d", staS1[i], la_staS1[i], &s1triger[i],
             &labelS1[i]);
-        fscanf(fp3, "%s %s %f %d", staS2[i], la_staS2[i], &s2triger[i],
+        fscanf(fp3, "%255s %9s %lf %d", staS2[i], la_staS2[i], &s2triger[i],
             &labelS2[i]);
     }
     Correct_Pshift(PT, ptriger, la_staP, labelP);
     Correct_Sshift(PT, s1triger, la_staS1, labelS1);
     Correct_Sshift(PT, s2triger, la_staS2, labelS2);
-#pragma omp parallel for shared(waveP, waveS1, waveS2, was, wbs, staP, ptriger, s1triger, s2triger, low, high, timezone, wb, wa, markP, markS1, markS2, np, ns) private(hd1, hd2, hd3, i, j)
+#pragma omp parallel for
     for (i = 0; i < ne * ns; i++) {
-	markP[i] = 1;
-        markS1[i] = 1;
-        markS2[i] = 1;
-        if ((waveP[i] = read_sac2(staP[i], &hd1, -3, ptriger[i] - timezone - wb - 1,
-                 ptriger[i] - timezone + wa + 1))
-            == NULL) {
-            markP[i] = 0;
-            //fprintf(stderr,"no station %s\n",staP[i]);
-        } else if (low > 0 && high > 0) {
-	    bpcc(waveP[i], hd1, low, high);
-	}
-	//in case user want to check waveform
-	//char tmp[100]; 
-	//sprintf(tmp,"%d/%s.%s.%c%cZ",EVE[i/ns].event,ST[i%ns].net, ST[i%ns].sta, ST[i%ns].comp[0],ST[i%ns].comp[1]);
-	//printf("%d/%s.%s.%c%cZ\n",EVE[i/ns].event,ST[i%ns].net, ST[i%ns].sta, ST[i%ns].comp[0],ST[i%ns].comp[1]);
-	//if(markP[i]==1)write_sac(tmp,hd1,waveP[i]);
-        if ((waveS1[i] = read_sac2(staS1[i], &hd2, -3, s1triger[i] - timezone - wbs - 1,
-                 s1triger[i] - timezone + was + 1))
-            == NULL) {
-            markS1[i] = 0;
-            //fprintf(stderr,"no station %s\n",staS1[i]);
-        } else if (low > 0 && high > 0) {
-            bpcc(waveS1[i], hd2, low, high);
-        }
-        if ((waveS2[i] = read_sac2(staS2[i], &hd3, -3, s2triger[i] - wbs - timezone - 1,
-                 s2triger[i] + was + timezone + 1))
-            == NULL) {
-            markS2[i] = 0;
-            //fprintf(stderr,"no station %s\n",staS2[i]);
-        } else if (low > 0 && high > 0) {
-            bpcc(waveS2[i], hd3, low, high);
-        }
+        double p_snr;
+        waveP[i] = read_arrival(staP[i], ptriger[i] - timezone, wb, wa, low, high, &p_snr);
+        EVE[i / ns].pSNR[i % ns] = (float)p_snr;
+        s_arrivals[i].wave[EAST] = read_arrival(staS1[i], s1triger[i] - timezone,
+                                               wbs, was, low, high, &s_arrivals[i].snr[EAST]);
+        s_arrivals[i].wave[NORTH] = read_arrival(staS2[i], s2triger[i] - timezone,
+                                                wbs, was, low, high, &s_arrivals[i].snr[NORTH]);
+        markP[i] = p_snr >= 0;
     }
 #pragma omp barrier
-    Cal_sSNR(waveS1, waveS2, markS1);
-    Cal_pSNR(waveP, markP);
+    /* Read Z at the S pick only for pairs without a common horizontal. */
+    for (i = 0; i < np; i++) {
+        for (j = 0; j < ns; j++) {
+            int a = PT[i].index[0] * ns + j, b = PT[i].index[1] * ns + j;
+            if (!(s_arrivals[a].wave[EAST] && s_arrivals[b].wave[EAST]) &&
+                !(s_arrivals[a].wave[NORTH] && s_arrivals[b].wave[NORTH]))
+                needs_vertical[a] = needs_vertical[b] = 1;
+        }
+    }
+#pragma omp parallel for
+    for (i = 0; i < size; i++) {
+        if (needs_vertical[i])
+            s_arrivals[i].wave[VERTICAL] = read_arrival(staP[i], s1triger[i] - timezone,
+                                                       wbs, was, low, high, &s_arrivals[i].snr[VERTICAL]);
+    }
+    free(needs_vertical);
     fclose(fp1);
     fclose(fp2);
     fclose(fp3);
     // calculate cc
     printf("	FDTCC starts to calculate ccv\n");
-    int pair_point[2];
-#pragma omp parallel for shared(PT, EVE, waveP) private(i, j, pair_point)
+#pragma omp parallel for shared(PT, EVE, waveP) private(i, j)
     for (i = 0; i < np; i++) {
-        Search_event(PT, EVE, pair_point, i);
+        int *pair_point = PT[i].index;
         for (j = 0; j < ns; j++) {
             if (markP[pair_point[0] * ns + j] == 0 || markP[pair_point[1] * ns + j] == 0 || EVE[pair_point[0]].pSNR[j] <= thre_SNR || EVE[pair_point[1]].pSNR[j] <= thre_SNR) {
                 PT[i].pk[2 * j].quality = 0;
@@ -530,18 +670,36 @@ int main(int argc, char** argv)
         }
     }
 #pragma omp barrier
-#pragma omp parallel for shared(PT, EVE, waveS1, waveS2) private(i, j, \
-    pair_point)
+#pragma omp parallel for private(i, j)
     for (i = 0; i < np; i++) {
-        Search_event(PT, EVE, pair_point, i);
         for (j = 0; j < ns; j++) {
-            if (markS1[pair_point[0] * ns + j] == 0 || markS1[pair_point[1] * ns + j] == 0 || EVE[pair_point[0]].sSNR[j] <= thre_SNR || EVE[pair_point[1]].sSNR[j] <= thre_SNR) {
-                PT[i].pk[2 * j + 1].quality = 0;
-                continue;
-            }
-            PT[i].pk[2 * j + 1].quality = 1;
+            const SArrival *a = &s_arrivals[PT[i].index[0] * ns + j];
+            const SArrival *b = &s_arrivals[PT[i].index[1] * ns + j];
+            int components[2], count = 0;
+            if (a->wave[EAST] && b->wave[EAST])
+                components[count++] = EAST;
+            if (a->wave[NORTH] && b->wave[NORTH])
+                components[count++] = NORTH;
+            if (count == 0 && a->wave[VERTICAL] && b->wave[VERTICAL])
+                components[count++] = VERTICAL;
 
-            SubccS(PT, waveS1, waveS2, pair_point, i, j);
+            double snr_a = 0, snr_b = 0;
+            int valid = count > 0;
+            for (int k = 0; k < count; k++) {
+                int c = components[k];
+                if (a->snr[c] < 0 || b->snr[c] < 0) {
+                    valid = 0;
+                    break;
+                }
+                snr_a += a->snr[c];
+                snr_b += b->snr[c];
+            }
+            PT[i].pk[2 * j + 1].quality = 0;
+            if (valid && (float)(snr_a / count) > thre_SNR &&
+                         (float)(snr_b / count) > thre_SNR) {
+                PT[i].pk[2 * j + 1].quality = 1;
+                SubccS(PT, a, b, components, count, i, j);
+            }
         }
     }
 #pragma omp barrier
@@ -560,15 +718,15 @@ int main(int argc, char** argv)
     fclose(fp1);
     printf("	Results were written in dt.cc\n");
     // free memory
-    for (i = 0; i < NP; i++) {
-        free(PO[i].pk);
-    }
     for (i = 0; i < np; i++) {
         free(PT[i].pk);
     }
     free(PT);
     free(PO);
     free(ST);
+    for (i = 0; i < ne; i++) {
+        free(EVE[i].pSNR);
+    }
     free(EVE);
     free(TB);
     for (i = 0; i < ne * ns; i++) {
@@ -576,8 +734,8 @@ int main(int argc, char** argv)
         free(staS1[i]);
         free(staS2[i]);
         free(waveP[i]);
-        free(waveS1[i]);
-        free(waveS2[i]);
+        for (int c = 0; c < S_COMPONENTS; c++)
+            free(s_arrivals[i].wave[c]);
         free(la_staP[i]);
         free(la_staS1[i]);
         free(la_staS2[i]);
@@ -588,20 +746,37 @@ int main(int argc, char** argv)
     free(staP);
     free(staS1);
     free(staS2);
+    free(markP);
     free(waveP);
-    free(waveS1);
-    free(waveS2);
+    free(s_arrivals);
     free(ptriger);
     free(s1triger);
     free(s2triger);
     free(labelP);
     free(labelS1);
     free(labelS2);
-    for (i = 0; i < NE; i++) {
+    for (i = 0; i < ne; i++) {
         free(PIN[i].pa);
-        free(PIN[i].time);
     }
     free(PIN);
+    return EXIT_SUCCESS;
+
+catalog_error:
+    if (fp1)
+        fclose(fp1);
+    free(catalog);
+    if (PIN) {
+        for (i = 0; i < ne; i++)
+            free(PIN[i].pa);
+        free(PIN);
+    }
+    for (i = 0; i < ne; i++) {
+        free(EVE[i].pSNR);
+    }
+    free(EVE);
+    free(PO);
+    free(ST);
+    return EXIT_FAILURE;
 }
 
 // transfer hms to sec
@@ -652,15 +827,15 @@ void Transfer_sec(EVENT* EVE, int ne)
 
 void Cal_tt(PAIR* PO, PAIR* PT, EVENT* EVE, STATION* ST)
 {
-    int i, j, ih, ig, k;
+    int i, j, ig, k;
     extern float trx, tdx, tdh;
     extern int np, ns;
-    int event[2];
     extern TTT* TB;
     double GCarc1, GCarc2;
-    #pragma omp parallel for shared(PO, PT, EVE, ST, TB, np, ns, trx, tdx, tdh) private(i, j, ih, ig, k, event, GCarc1, GCarc2)
+    #pragma omp parallel for shared(PO, PT, EVE, ST, TB, np, ns, trx, tdx, tdh) private(i, j, ig, k, GCarc1, GCarc2)
     for (i = 0; i < np; i++) {
-        Search_event(PO, EVE, event, i);
+        int *event = PO[i].index;
+        memcpy(PT[i].index, event, sizeof PT[i].index);
         PT[i].event1 = PO[i].event1;
         PT[i].event2 = PO[i].event2;
         k = 0;
@@ -670,13 +845,11 @@ void Cal_tt(PAIR* PO, PAIR* PT, EVENT* EVE, STATION* ST)
             strcpy(PT[i].pk[k].phase, "P");
             strcpy(PT[i].pk[k + 1].phase, "S");
             ddistaz(ST[j].stla, ST[j].stlo, EVE[event[0]].evla, EVE[event[0]].evlo, &GCarc1);
-            ih = rint(EVE[event[0]].evdp / tdh);
-            ig = ih * rint(trx / tdx) + rint(GCarc1 / tdx);
+            ig = grid_index(GCarc1, EVE[event[0]].evdp);
 	    PT[i].pk[k].arr1 = TB[ig].ptime + (GCarc1 - TB[ig].gdist) * TB[ig].prayp + (EVE[event[0]].evdp - TB[ig].dep) * TB[ig].phslow;
             PT[i].pk[k + 1].arr1 = TB[ig].stime + (GCarc1 - TB[ig].gdist) * TB[ig].srayp + (EVE[event[0]].evdp - TB[ig].dep) * TB[ig].shslow;
             ddistaz(ST[j].stla, ST[j].stlo, EVE[event[1]].evla, EVE[event[1]].evlo, &GCarc2);
-            ih = rint(EVE[event[1]].evdp / tdh);
-            ig = ih * rint(trx / tdx) + rint(GCarc2 / tdx);
+            ig = grid_index(GCarc2, EVE[event[1]].evdp);
             PT[i].pk[k].arr2 = TB[ig].ptime + (GCarc2 - TB[ig].gdist) * TB[ig].prayp + (EVE[event[1]].evdp - TB[ig].dep) * TB[ig].phslow;
             PT[i].pk[k + 1].arr2 = TB[ig].stime + (GCarc2 - TB[ig].gdist) * TB[ig].srayp + (EVE[event[1]].evdp - TB[ig].dep) * TB[ig].shslow;
             PT[i].pk[k].diff = PT[i].pk[k].arr2 - PT[i].pk[k].arr1;
@@ -685,24 +858,6 @@ void Cal_tt(PAIR* PO, PAIR* PT, EVENT* EVE, STATION* ST)
         }
     }
     #pragma omp barrier
-}
-
-void Search_event(PAIR* PO, EVENT* EVE, int* serial, int n)
-{
-    int i;
-    extern int ne;
-    for (i = 0; i < ne; i++) {
-        if (EVE[i].event == PO[n].event1) {
-            serial[0] = i;
-            break;
-        }
-    }
-    for (i = 0; i < ne; i++) {
-        if (EVE[i].event == PO[n].event2) {
-            serial[1] = i;
-            break;
-        }
-    }
 }
 
 /* * Modified by M. Zhang
@@ -768,11 +923,11 @@ void ddistaz(double stalat, double stalon, double evtlat, double evtlon,
     gg = -cc * ee;
     hh = cc * dd;
     kk = -sin(ecolat);
-    del = acos(a * aa + b * bb + c * cc);
+    del = acos(fmax(-1.0, fmin(1.0, a * aa + b * bb + c * cc)));
     *delta = del / rad; // delta
 }
 
-void Correct_Pshift(PAIR* PT, float* a, char** b, int* c)
+void Correct_Pshift(PAIR* PT, double* a, char** b, int* c)
 {
     int i, j, k;
     #pragma omp parallel for shared(PT, a, b, c, ne, ns, np) private(i, j, k)
@@ -801,7 +956,7 @@ void Correct_Pshift(PAIR* PT, float* a, char** b, int* c)
     #pragma omp barrier
 }
 
-void Correct_Sshift(PAIR* PT, float* a, char** b, int* c)
+void Correct_Sshift(PAIR* PT, double* a, char** b, int* c)
 {
     int i, j, k;
     #pragma omp parallel for shared(PT, a, b, c, ne, ns, np) private(i, j, k)
@@ -851,25 +1006,29 @@ void SubccP(PAIR* PT, float** waveP, int* a, int i, int j)
             w = 0.5 * (wa1 + wb);
         ref_shift = (int)(w / delta);
         w = ref_shift * delta;
-        Npoint = (int)(2 * w / delta - 0.5);
+        Npoint = 2 * ref_shift;
         Wpoint = (int)((wa1 + wb) / delta - 0.5);
         PT[i].pk[2 * j].ccv = 0;
         PT[i].pk[2 * j].shift = 0;
         normMaster = 0.0;
         norm = 0.0;
         for (k = 0; k <= Wpoint; k++) {
-            norm += waveP[a[1] * ns + j][k + t_shift] * waveP[a[1] * ns + j][k + t_shift];
-            normMaster += waveP[a[0] * ns + j][k + t_shift] * waveP[a[0] * ns + j][k + t_shift];
+            norm += (double)waveP[a[1] * ns + j][k + t_shift] * waveP[a[1] * ns + j][k + t_shift];
+            normMaster += (double)waveP[a[0] * ns + j][k + t_shift] * waveP[a[0] * ns + j][k + t_shift];
+        }
+        if (norm == 0.0 || normMaster == 0.0) {
+            PT[i].pk[2 * j].quality = 0;
+            return;
         }
         for (k = 0; k <= Npoint; k++) {
             cc = 0.0;
             if (k <= ref_shift) {
                 for (kk = ref_shift - k; kk <= Wpoint; kk++) {
-                    cc += waveP[a[0] * ns + j][kk - ref_shift + k + t_shift] * waveP[a[1] * ns + j][kk + t_shift];
+                    cc += (double)waveP[a[0] * ns + j][kk - ref_shift + k + t_shift] * waveP[a[1] * ns + j][kk + t_shift];
                 }
             } else {
                 for (kk = 0; kk <= Wpoint - (k - ref_shift); kk++) {
-                    cc += waveP[a[0] * ns + j][kk + k - ref_shift + t_shift] * waveP[a[1] * ns + j][kk + t_shift];
+                    cc += (double)waveP[a[0] * ns + j][kk + k - ref_shift + t_shift] * waveP[a[1] * ns + j][kk + t_shift];
                 }
             }
             tmp = cc / (sqrt(norm) * sqrt(normMaster));
@@ -884,13 +1043,11 @@ void SubccP(PAIR* PT, float** waveP, int* a, int i, int j)
     }
 }
 
-void SubccS(PAIR* PT, float** waveS1, float** waveS2, int* a, int i, int j)
+static void SubccS(PAIR* PT, const SArrival *a, const SArrival *b,
+                   const int *components, int count, int i, int j)
 {
-    int Npoint, Wpoint, k, kk, ref_shift;
+    int Npoint, Wpoint, k, ref_shift;
     float s_p;
-    double cc1, norm1, normMaster1, cc2, norm2, normMaster2, tmp;
-    extern int ns;
-    extern float wbs, was, delta, wfs, thre_shift;
     int tt;
     int t_shift = (int)(1/delta);
     float w, wbs1;
@@ -910,35 +1067,38 @@ void SubccS(PAIR* PT, float** waveS1, float** waveS2, int* a, int i, int j)
         }
         ref_shift = (int)(w / delta);
         w = ref_shift * delta;
-        Npoint = (int)(2 * w / delta - 0.5);
+        Npoint = 2 * ref_shift;
         Wpoint = (int)((was + wbs1) / delta - 0.5);
         PT[i].pk[2 * j + 1].ccv = 0;
         PT[i].pk[2 * j + 1].shift = 0;
-        normMaster1 = 0.0;
-        norm1 = 0.0;
-        normMaster2 = 0.0;
-        norm2 = 0.0;
-        for (k = 0; k <= Wpoint; k++) {
-            norm1 += waveS1[a[1] * ns + j][tt + k +t_shift] * waveS1[a[1] * ns + j][tt + k +t_shift];
-            normMaster1 += waveS1[a[0] * ns + j][tt + k + t_shift] * waveS1[a[0] * ns + j][tt + k + t_shift];
-            norm2 += waveS2[a[1] * ns + j][tt + k + t_shift] * waveS2[a[1] * ns + j][k + tt + t_shift];
-            normMaster2 += waveS2[a[0] * ns + j][tt + k + t_shift] * waveS2[a[0] * ns + j][tt + k + t_shift];
+        const float *first[2], *second[2];
+        double norm[2];
+        for (int c = 0; c < count; c++) {
+            first[c] = a->wave[components[c]] + tt + t_shift;
+            second[c] = b->wave[components[c]] + tt + t_shift;
+            double norm_a = 0, norm_b = 0;
+            for (int t = 0; t <= Wpoint; t++) {
+                norm_a += (double)first[c][t] * first[c][t];
+                norm_b += (double)second[c][t] * second[c][t];
+            }
+            if (norm_a == 0 || norm_b == 0) {
+                PT[i].pk[2 * j + 1].quality = 0;
+                return;
+            }
+            norm[c] = sqrt(norm_a) * sqrt(norm_b);
         }
         for (k = 0; k <= Npoint; k++) {
-            cc1 = 0.0;
-            cc2 = 0.0;
-            if (k <= ref_shift) {
-                for (kk = ref_shift - k; kk <= Wpoint; kk++) {
-                    cc1 += waveS1[a[0] * ns + j][tt + kk - ref_shift + k + t_shift] * waveS1[a[1] * ns + j][tt + kk + t_shift];
-                    cc2 += waveS2[a[0] * ns + j][tt + kk - ref_shift + k + t_shift] * waveS2[a[1] * ns + j][tt + kk + t_shift];
-                }
-            } else {
-                for (kk = 0; kk <= Wpoint - (k - ref_shift); kk++) {
-                    cc1 += waveS1[a[0] * ns + j][tt + kk - ref_shift + k + t_shift] * waveS1[a[1] * ns + j][tt + kk + t_shift];
-                    cc2 += waveS2[a[0] * ns + j][tt + kk - ref_shift + k + t_shift] * waveS2[a[1] * ns + j][tt + kk + t_shift];
-                }
+            int lag = k - ref_shift;
+            int start = lag < 0 ? -lag : 0;
+            int end = lag > 0 ? Wpoint - lag : Wpoint;
+            double tmp = 0;
+            for (int c = 0; c < count; c++) {
+                double dot = 0;
+                for (int t = start; t <= end; t++)
+                    dot += (double)first[c][t + lag] * second[c][t];
+                tmp += dot / norm[c];
             }
-            tmp = ((cc1 / (sqrt(norm1) * sqrt(normMaster1))) + (cc2 / (sqrt(norm2) * sqrt(normMaster2)))) / 2;
+            tmp /= count;
             if (fabs(tmp) > PT[i].pk[2 * j + 1].ccv) {
                 PT[i].pk[2 * j + 1].ccv = fabs(tmp);
                 PT[i].pk[2 * j + 1].shift = k * delta - w;
@@ -949,86 +1109,39 @@ void SubccS(PAIR* PT, float** waveS1, float** waveS2, int* a, int i, int j)
     }
 }
 
-void Cal_pSNR(float** wave, int* mark)
+/* Negative means undefined and always rejects the selected arrival. */
+static double component_snr(const float *wave, float before, float after)
 {
-    extern float delta, wa, wb;
-    extern int ns, ne;
-    int i, j, k;
-    double s, n;
-    int t_shift = (int)(1/delta);
-    int spoint, npoint;
-    extern EVENT* EVE;
-    spoint = (int)(wa / delta - 0.5);
-    npoint = (int)(wb / delta - 0.5);
-    #pragma omp parallel for shared(EVE, wave, mark, t_shift, spoint, npoint, ne, ns) private(i, j, k, s, n)
-    for (i = 0; i < ne; i++) {
-        for (k = 0; k < ns; k++) {
-            if (mark[k + i * ns] == 0) {
-                EVE[i].pSNR[k] = 0;
-                continue;
-            }
-            s = 0;
-            n = 0;
-            for (j = 0; j < spoint; j++)
-                s += wave[i * ns + k][j + npoint + t_shift] * wave[i * ns + k][j + npoint + t_shift];
-            for (j = 0; j < npoint; j++)
-                n += wave[i * ns + k][j + t_shift] * wave[i * ns + k][j + t_shift];
-            EVE[i].pSNR[k] = (s / spoint) / (n / npoint);
-        }
-    }
-    #pragma omp barrier
-}
-
-void Cal_sSNR(float** wave1, float** wave2, int* mark)
-{
-    extern float delta, was, wbs;
-    extern int ns, ne;
-    int i, j, k;
-    int t_shift = (int)(1/delta);
-    double s1, n1, s2, n2;
-    int spoint, npoint;
-    extern EVENT* EVE;
-    spoint = (int)(was / delta - 0.5);
-    npoint = (int)(wbs / delta - 0.5);
-    #pragma omp parallel for shared(EVE, wave1, wave2, mark, t_shift, spoint, npoint, ne, ns) private(i, j, k, s1, s2, n1, n2)
-    for (i = 0; i < ne; i++) {
-        for (k = 0; k < ns; k++) {
-            if (mark[i * ns + k] == 0) {
-                EVE[i].sSNR[k] = 0;
-                continue;
-            }
-            s1 = 0;
-            n1 = 0;
-            s2 = 0;
-            n2 = 0;
-            for (j = 0; j < spoint; j++)
-                s1 += wave1[i * ns + k][j + npoint + t_shift] * wave1[i * ns + k][j + npoint + t_shift];
-            for (j = 0; j < npoint; j++)
-                n1 += wave1[i * ns + k][j + t_shift] * wave1[i * ns + k][j + t_shift];
-            for (j = 0; j < spoint; j++)
-                s2 += wave2[i * ns + k][j + npoint + t_shift] * wave2[i * ns + k][j + npoint + t_shift];
-            for (j = 0; j < npoint; j++)
-                n2 += wave2[i * ns + k][j + t_shift] * wave2[i * ns + k][j + t_shift];
-            EVE[i].sSNR[k] = 0.5 * ((s1 / spoint) / (n1 / npoint) + (s2 / spoint) / (n2 / npoint));
-        }
-    }
-    #pragma omp barrier
+    int signal_count = (int)(after / delta - 0.5);
+    int noise_count = (int)(before / delta - 0.5);
+    if (!wave || signal_count <= 0 || noise_count <= 0)
+        return -1;
+    wave += (int)(1 / delta);
+    double noise = 0, signal = 0;
+    for (int j = 0; j < noise_count; j++)
+        noise += (double)wave[j] * wave[j];
+    wave += noise_count;
+    for (int j = 0; j < signal_count; j++)
+        signal += (double)wave[j] * wave[j];
+    if (noise == 0 || !isfinite(noise) || !isfinite(signal))
+        return -1;
+    return (signal / signal_count) / (noise / noise_count);
 }
 
 void Replace(PAIR* PT, PHASEINF* PIN, int a, int b)
 {
-    int i, j;
-    extern int np, ns;
-    for (i = 0; i < 2 * ns; i++) {
-        if (strcmp(PT[a].pk[b].sta, PIN[PT[a].event1].pa[i].sta) == 0 && strcmp(PT[a].pk[b].phase, PIN[PT[a].event1].pa[i].phase) == 0) {
-            PT[a].pk[b].arr1 = PIN[PT[a].event1].time[i];
-            break;
-        }
-    }
-    for (i = 0; i < 2 * ns; i++) {
-        if (strcmp(PT[a].pk[b].sta, PIN[PT[a].event2].pa[i].sta) == 0 && strcmp(PT[a].pk[b].phase, PIN[PT[a].event2].pa[i].phase) == 0) {
-            PT[a].pk[b].arr2 = PIN[PT[a].event2].time[i];
-            break;
+    PICK *pick = &PT[a].pk[b];
+    for (int side = 0; side < 2; side++) {
+        PHASEINF *picks = &PIN[PT[a].index[side]];
+        for (int i = 0; i < picks->count; i++) {
+            PHASE *observed = &picks->pa[i];
+            if (strcmp(pick->sta, observed->sta) == 0 && strcmp(pick->phase, observed->phase) == 0) {
+                if (side == 0)
+                    pick->arr1 = observed->time;
+                else
+                    pick->arr2 = observed->time;
+                break;
+            }
         }
     }
 }
@@ -1043,6 +1156,9 @@ void taper(float* yarray, int nlen, float start, float end)
     m1 = (int)(nlen * start + 0.5);
     m2 = m1 + 1;
 
+    m3 = (int)(nlen * end + 0.5);
+    if (m1 <= 0 || m3 <= 0)
+        return;
     ang = 3.1415926 / (float)(m1);
 
     for (i = 0; i <= m1; i++) {
@@ -1051,7 +1167,6 @@ void taper(float* yarray, int nlen, float start, float end)
         yarray[i] = yarray[i] * cs;
     }
 
-    m3 = (int)(nlen * end + 0.5);
     m5 = nlen - m3 - 1;
     m4 = m5 + 1;
     ang = 3.1415926 / (float)(m3);
@@ -1087,46 +1202,15 @@ void rtrend(float* y, int n)
     }
 }
 
-//do bandpass filtering for templates and traces
-void bpcc(float* yarray, SACHEAD hd, float low, float high)
+/* Apply the same mean removal, detrend and taper to both filter inputs. */
+static void prepare_bandpass(float *wave, int npts)
 {
-    /* Local variables */
-    //float low, high;
-    double attenuation, transition_bandwidth;
-    int nlen;
-    //SACHEAD hd;
-    double delta_d;
-    int order;
-    //float *yarray;
-    int passes;
-    float total, sum, mean, taperb;
-    int j;
-
-    sum = 0.0;
-    //rmean
-    for (j = 0; j < hd.npts; j++) {
-        sum += yarray[j];
-    }
-    for (j = 0; j < hd.npts; j++) {
-        yarray[j] = yarray[j] - sum / hd.npts;
-    }
-    delta_d = hd.delta;
-    nlen = hd.npts;
-
-    //rtrend
-    rtrend(yarray, nlen);
-    /*taper function*/
-    //taper(yarray,hd.npts,0.05,0.05); //sac default hanning window 0.05
-    taperb = 0.0001;
-    if (hd.npts < 20000) {
-        taperb = 0.01;
-    }
-    taper(yarray, hd.npts, taperb, taperb);
-    passes = 2;
-    order = 4;
-    transition_bandwidth = 0.0;
-    attenuation = 0.0;
-    xapiir(yarray, nlen, SAC_BUTTERWORTH, transition_bandwidth, attenuation, order, SAC_BANDPASS, low, high, delta_d, passes);
-    //    write_sac("test.sac",hd,yarray);
-    //    exit(-1);
+    float sum = 0.0;
+    for (int j = 0; j < npts; j++)
+        sum += wave[j];
+    for (int j = 0; j < npts; j++)
+        wave[j] -= sum / npts;
+    rtrend(wave, npts);
+    float fraction = npts < 20000 ? 0.01f : 0.0001f;
+    taper(wave, npts, fraction, fraction);
 }

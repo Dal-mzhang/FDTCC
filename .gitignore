@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+src/*.o
+bin/FDTCC-core
+bin/libfdtcc.*
+test-results.json
+
+.DS_Store
+.sachist
+*.o
+*.a
+*.so
+*.dylib

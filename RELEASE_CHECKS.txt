@@ -1,0 +1,39 @@
+FDTCC MiniSEED-only release checks, 2026-12-06
+
+Local platform: macOS arm64; Python 3.11.7; ObsPy 1.4.2; NumPy 1.26.2.
+
+PASS: 81/81 portable release checks.
+PASS: 158 MiniSEED component-selection and SNR cases.
+PASS: 540/540 native C-kernel cases under AddressSanitizer and UBSan.
+      These sanitizer tests exercise the C kernel through synthetic in-memory
+      callbacks; the Python/ObsPy integration is covered by the release suite.
+      Leak detection was not available/enabled in this sanitizer run.
+PASS: reference Demo/dt.cc is byte-identical in both modes with 1/4 threads.
+PASS: 50-1000 Hz synthetic timing across midnight, including the formerly
+      failing 200/250/500/1000 Hz late-day continuous cases.
+PASS: STEIM1/STEIM2, INT32, FLOAT32/FLOAT64, polarity, known integer and
+      fractional-grid lags, extreme amplitudes, split records and gaps.
+PASS: ambiguous locations, conflicting overlaps/rates/grids, nonfinite data,
+      malformed options, unknown pair IDs and duplicate IDs are rejected.
+PASS: rejected runs preserve prior dt.cc; long/spaced paths and simultaneous
+      independent runs work; FDTCC temporary processing directories are removed.
+PASS: real full-day smoke test: 24 stations, 1,387 input events, 46,522 pairs,
+      99,864 waveform-window reads and 192,958 accepted phase measurements.
+      This smoke test used raw downloaded counts without response removal;
+      it is not a comparison with the earlier velocity-input earthquake catalog.
+      All 24 raw MiniSEED download hashes remain unchanged.
+PASS: MiniSEED input only; no SAC waveform I/O or waveform staging.
+
+The demo contains three physical multichannel MiniSEED files. The daily and
+per-event example folders share them through directory links. Those bundled
+reference recordings were migrated once from the previous demo; the released
+reader and tests read MiniSEED exclusively. The native one-day data test used
+unmodified FDSN MiniSEED downloads.
+
+Required remaining platform qualification: build and run both Python test
+suites on Linux before advertising this revision as Linux-validated. Linux
+Makefile rules are included but were not executable in this local environment.
+MiniSEED 3 and Windows builds are outside this release's supported scope.
+
+SAC DSP libraries remain a build dependency for the existing Butterworth
+filter mathematics. They do not supply waveform file input in this revision.

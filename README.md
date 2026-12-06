@@ -1,42 +1,66 @@
-			Fast double-difference cross-correlation (FDTCC)
-							Authors: Min Liu & Miao Zhang
-							mliu@cuhk.edu.hk & miao.zhang@dal.ca
-	1.Usage
-		FDTCC -C(ife/ifd/ifp) -W(wb/wa/wf/wbs/was/wfs) -D(delta/threshold/thre_SNR/thre_shift) -G(trx/trh/tdx/tdh) 
-		-B(low/high) -F(f)
-   	--------------------------------------explanation----------------------------------------
-		-C: specify the path of event.sel, dt.ct and phase.dat (1: yes, 0: default names)
-		-W: waveform window length before and after picks and their maximum shift length
-		-D: sampling interval, CC threshold, SNR threshold, maximum abs(t1-t2) of the two picks
-		-G: ranges and grids in horizontal direction and depth (in traveltime table)
-		-F: input data format (0: continuous data; 1: event segments)
-		-B: waveform bandpass filtering (e.g., 2/8; -1/-1: no filter applied).
-      	   	SAC name format: date/net.sta.comp, e.g., 20210101/AA.BBBB.HHZ
-                           or eventID/net.sta.comop, e.g., 8/AA.BBBB.HHZ).
-		staDir: stations directory
-       		tttDir: travel-time directory
-       		wavDir: waveform directory
-       		eveDir: event.sel (optional)
-       		dctDir: dt.ct (optional)       
-		paDir:	phast.dat (optional)
-	2.Input file
-		phase.dat		# in hypoDD format
-		event.sel 		# in hypoDD format
-		dt.ct     		# in hypoDD format
-		station.dat		# in REAL format
-		waveform data		# raw data
-		travel-time table	# in REAL format
+# FDTCC: direct MiniSEED input
 
-	3.Outfile
-		dt.cc			# can be used in hypoDD, Growclust and tomoDD directly
+FDTCC computes waveform cross-correlation differential times for earthquake relocation. This edition reads **MiniSEED 2 only** through ObsPy and passes analysis windows to the C correlation kernel in memory. It creates no SAC waveforms or intermediate waveform copies. Daily and event-cut recordings use the same command-line interface.
 
-	4.Demo
-		$bash runFCC.sh
-		
-	If you use FDTCC in research that you submit, please cite the two papers:
-		1) Multistage Nucleation of the 2021 Yangbi MS 6.4 Earthquake and Its Foreshocks, Journal of Geophysical Research: Solid Earth, 2022, https://doi.org/10.1029/2022JB024091.
-		2) Investigation of the 2013 Eryuan, Yunnan, China MS 5.5 Earthquake Sequence: Aftershock Migration, Seismogenic Structure and Hazard Implication, Tectonophysics, 2022, https://doi.org/10.1016/j.tecto.2022.229445
-	
-	FDTCC is integrated into the earthquake detection and location workflow - LOC-FLOW, more details please see our SRL paper:  
-		LOC-FLOW: An End-to-End Machine-Learning-Based High-Precision Earthquake Location Workflow, Seismological Research Letters, 2022, https://doi.org/10.1785/0220220019
-![image](https://github.com/MinLiu19/FDTCC/blob/main/Workflow.jpg)
+## Versions and authorship
+
+The original FDTCC implementation was developed by **Min Liu and Miao Zhang**. It processes SAC waveforms and is available in the [original repository](https://github.com/MinLiu19/FDTCC). The pre-update version of this repository is preserved at [commit 86b4992](https://github.com/Dal-mzhang/FDTCC/tree/86b49929fadf82f9fd6a1c7b9b584d4a9da7697a).
+
+This **MiniSEED-only revision was developed by Miao Zhang, with assistance from Codex** in implementation, testing and documentation. It adds direct in-memory MiniSEED input and a Python demo, while retaining the original FDTCC method and research citations. The original license and copyright notice are preserved.
+
+## Build and run
+
+Use Python with ObsPy and NumPy, a C compiler with OpenMP, and the SAC DSP libraries used by the existing Butterworth filters. Those libraries supply filtering functions; SAC waveform I/O is not used. Set `SAC_PREFIX` or `OMP_PREFIX` if your libraries are outside the default locations.
+
+```sh
+python3 -m pip install -r requirements.txt
+make -C src
+python3 Demo/runFDTCC.py
+```
+
+The Python demo works from any working directory. It preserves the former Bash demo's scientific parameters. The three multichannel MiniSEED files in `Demo/waveforms/20190704` contain the bundled reference recordings. Event directories `1` and `7` are directory links to that same data, so both modes share one physical waveform copy.
+
+```sh
+python3 Demo/runFDTCC.py --mode 0 --threads 4 --output-dir /tmp/fdtcc-demo
+python3 Demo/runFDTCC.py --help
+```
+
+The build creates `bin/libfdtcc.dylib` on macOS or `bin/libfdtcc.so` on Linux. `bin/FDTCC` is the Python entry point. Use the interpreter that has ObsPy installed:
+
+```sh
+python3 bin/FDTCC -F1 -B2/8 -C1/1/1 -W0.2/1.0/0.3/0.5/1.5/0.5 \
+  -D0.01/0.7/1/2 -G3/20/0.02/2 Demo/station.dat Demo/tt_db/ttdb.txt \
+  Demo/waveforms Demo/event.sel Demo/dt.ct Demo/hypoDD.pha
+```
+
+This writes `dt.cc` and `dt.cc.json` in the working directory. `dt.cc.json` records the input format, files, settings, accepted measurements and unavailable windows. Existing output is replaced only after successful processing and output checks. Temporary directories hold text controls and calculation outputs, and are removed when the run finishes; waveform samples stay in RAM.
+
+## Input organization
+
+| Mode | Folder | Time reference |
+|---|---|---|
+| `-F0` daily | `waveforms/YYYYMMDD/*.mseed` | Midnight UTC on that date |
+| `-F1` event-cut | `waveforms/eventID/*.mseed` | UTC event origin in `event.sel` |
+
+Filenames are unrestricted: MiniSEED record headers identify network, station, location and channel. Components may occupy separate files or multichannel files. The demo files keep their absolute UTC sample timestamps even when shared by the two input modes. `event.sel` uses the hypoDD date/time format `YYYYMMDD HHMMSScc` (centiseconds), followed by latitude, longitude, depth, magnitude, horizontal error, vertical error, RMS and event ID.
+
+- The station file uses `longitude latitude network station channel elevation_km`. The channel's first two letters select the E, N and Z component family. Station codes must be unique because phase picks identify stations without a network code.
+- Select one location code for each station/channel. Conflicting locations, sample rates, off-grid segments, and overlapping samples produce errors. Identical overlaps and contiguous split records are supported.
+- Gaps are kept as separate segments. A component is unavailable if its analysis window, including the one-second filter padding, intersects a gap or extends outside the recorded coverage. Missing samples are not filled with zeros or interpolated. Other valid windows remain eligible.
+- Daily windows crossing midnight need actual adjacent-day samples in that date folder. Directory links can share a waveform file between folders without duplicating it.
+- The requested `-D` sample interval must match the selected waveforms. FDTCC does not resample, remove instrument responses or rotate sensor axes. Prepare consistent recordings and E/N/Z orientations before correlation.
+- `dt.ct` headers select the event pairs. Observed travel times in the phase file replace theoretical times; the travel-time table supplies missing picks. Additional phase-file events absent from `event.sel` are ignored. Conflicting duplicate picks are rejected.
+- `-C` has three 0/1 switches for explicit catalog, pair and phase-file paths. A zero uses `event.sel`, `dt.ct` or `phase.dat` in the working directory. Supply explicit paths only for switches set to one, in that order.
+
+See [FDTCC-method.md](FDTCC-method.md) for component selection, filtering and parameter definitions.
+
+## Tests and compatibility
+
+```sh
+python3 tests/test_release.py --report test-results.json
+python3 tests/s_components.py
+```
+
+The release suite checks both modes, known P/S lags, midnight timing at 50–1000 Hz, STEIM1/2, INT32 and FLOAT32/64 encodings, polarity, component availability, gaps and overlaps, invalid inputs, output preservation, parallel runs and the bundled reference output. The component suite checks 158 combinations and quality-control cases using MiniSEED only.
+
+The local validation environment is macOS arm64, Python 3.11.7, ObsPy 1.4.2 and NumPy 1.26.2. Linux build rules are provided, but this revision still needs a Linux build/test run before Linux release qualification. Windows builds and MiniSEED 3 are not supported by this package.
